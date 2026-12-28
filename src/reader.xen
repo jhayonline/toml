@@ -1,0 +1,586 @@
+grab { slice, join, split, replace, starts_with, parse_i64, parse_float, from_bytes } from "std::text";
+grab { from_list } from "std::bytes";
+grab { new_tables, open_table, open_list, table_at, put, table_json, ROOT } from "tables";
+
+# A piece of a document that was read, and where the next one starts.
+struct Piece {
+    # A value as JSON, or a name as it is.
+    text: string,
+    next: i32
+}
+
+struct Names {
+    names: list<string>,
+    next: i32
+}
+
+# The text to read. A position in it counts bytes.
+struct Source {
+    text: string,
+    data: bytes
+}
+
+# The most that lists and inline tables can be nested.
+const DEEPEST: i32 = 100;
+
+const TAB: i32 = 9;
+const NEW_LINE: i32 = 10;
+const RETURN: i32 = 13;
+const SPACE: i32 = 32;
+const DOUBLE: i32 = 34;
+const HASH: i32 = 35;
+const SINGLE: i32 = 39;
+const COMMA: i32 = 44;
+const DASH: i32 = 45;
+const DOT: i32 = 46;
+const COLON: i32 = 58;
+const EQUALS: i32 = 61;
+const OPEN_LIST: i32 = 91;
+const BACKSLASH: i32 = 92;
+const CLOSE_LIST: i32 = 93;
+const UNDERSCORE: i32 = 95;
+const OPEN_TABLE: i32 = 123;
+const CLOSE_TABLE: i32 = 125;
+
+# The byte at a position, or 0 after the end. A document can't have a zero byte itself.
+function peek(source: Source, at: i32) -> i32 {
+    return at < len(source.data) ? source.data[at] : 0;
+}
+
+function line_of(source: Source, at: i32) -> i32 {
+    return len(split(slice(source.text, 0, at), "\n"));
+}
+
+function wrong(source: Source, at: i32, reason: string) -> null {
+    let line = line_of(source, at);
+
+    panic("line {line}: {reason}");
+}
+
+function is_digit(byte: i32) -> bool {
+    return byte >= 48 && byte <= 57;
+}
+
+function is_letter(byte: i32) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122);
+}
+
+function is_name_byte(byte: i32) -> bool {
+    return is_letter(byte) || is_digit(byte) || byte == DASH || byte == UNDERSCORE;
+}
+
+function skip_spaces(source: Source, start: i32) -> i32 {
+    let mut at = start;
+    while (peek(source, at) == SPACE || peek(source, at) == TAB) at += 1;
+
+    return at;
+}
+
+function at_line_end(source: Source, at: i32) -> bool {
+    let byte = peek(source, at);
+
+    return at >= len(source.data) || byte == NEW_LINE || (byte == RETURN && peek(source, at + 1) == NEW_LINE);
+}
+
+# After the spaces and the comment that may end a line, and after its end.
+function finish_line(source: Source, start: i32) -> i32 {
+    let mut at = skip_spaces(source, start);
+    if (peek(source, at) == HASH) {
+        while (!at_line_end(source, at)) {
+            if (is_control(peek(source, at))) wrong(source, at, "a comment can't have this control character");
+            at += 1;
+        }
+    }
+
+    if (!at_line_end(source, at)) wrong(source, at, "expected the end of the line, found `{shown(source, at)}`");
+    if (at >= len(source.data)) return at;
+
+    return peek(source, at) == RETURN ? at + 2 : at + 1;
+}
+
+function is_control(byte: i32) -> bool {
+    return (byte < 32 && byte != TAB) || byte == 127;
+}
+
+# What is at a position, for messages.
+function shown(source: Source, at: i32) -> string {
+    if (at_line_end(source, at)) return "the end of the line";
+
+    let mut end = at + 1;
+    while (peek(source, end) >= 128 && peek(source, end) < 192) end += 1;
+
+    return slice(source.text, at, end);
+}
+
+# --- Names ---
+
+function read_name(source: Source, start: i32) -> Piece {
+    let byte = peek(source, start);
+    if (byte == DOUBLE || byte == SINGLE) {
+        if (is_triple(source, start)) wrong(source, start, "a name can't be a text of several lines");
+        return read_text(source, start);
+    }
+
+    let mut end = start;
+    while (is_name_byte(peek(source, end))) end += 1;
+    if (end == start) wrong(source, start, "expected a name, found `{shown(source, start)}`");
+
+    return Piece {
+        text: slice(source.text, start, end),
+        next: end
+    };
+}
+
+# `a.b."c d"`
+function read_names(source: Source, start: i32) -> Names {
+    let mut names: list<string> = [];
+    let mut at = start;
+
+    while (true) {
+        let name = read_name(source, skip_spaces(source, at));
+        names = append(names, name.text);
+        at = skip_spaces(source, name.next);
+        if (peek(source, at) != DOT) stop;
+        at += 1;
+    }
+
+    return Names {
+        names: names,
+        next: at
+    };
+}
+
+# --- Texts ---
+
+function is_triple(source: Source, at: i32) -> bool {
+    let quote = peek(source, at);
+
+    return peek(source, at + 1) == quote && peek(source, at + 2) == quote;
+}
+
+# A text in any of the four kinds of quotes, without them.
+function read_text(source: Source, start: i32) -> Piece {
+    let quote = peek(source, start);
+    let several_lines = is_triple(source, start);
+    let mut at = start + (several_lines ? 3 : 1);
+    if (several_lines && at_line_end(source, at) && at < len(source.data)) at += peek(source, at) == RETURN ? 2 : 1;
+
+    let mut parts: list<string> = [];
+    let mut begin = at;
+    while (true) {
+        if (at >= len(source.data)) wrong(source, start, "this text has no end");
+        let byte = peek(source, at);
+
+        if (byte == quote && !several_lines) stop;
+        if (byte == quote && is_triple(source, at)) {
+            # One or two more quotes belong to the text.
+            let mut end = at + 3;
+            while (peek(source, end) == quote) end += 1;
+            if (end - at > 5) wrong(source, at, "there are too many quotes at the end of this text");
+            at = end - 3;
+            stop;
+        }
+
+        if (byte == BACKSLASH && quote == DOUBLE) {
+            let escape = read_escape(source, at, several_lines);
+            parts = append(append(parts, slice(source.text, begin, at)), escape.text);
+            at = escape.next;
+            begin = at;
+            skip;
+        }
+
+        let line_end = byte == NEW_LINE || (byte == RETURN && peek(source, at + 1) == NEW_LINE);
+        if (line_end && !several_lines) wrong(source, start, "this text doesn't end on its line");
+        if (is_control(byte) && !line_end) wrong(source, at, "a text can't have this control character; write it as `\\u00..`");
+        at += 1;
+    }
+
+    return Piece {
+        text: join(append(parts, slice(source.text, begin, at)), ""),
+        next: at + (several_lines ? 3 : 1)
+    };
+}
+
+function read_escape(source: Source, at: i32, several_lines: bool) -> Piece {
+    let letter = shown(source, at + 1);
+    let codes = {
+        "b": 8,
+        "e": 27,
+        "t": TAB,
+        "n": NEW_LINE,
+        "f": 12,
+        "r": RETURN,
+        "\"": DOUBLE,
+        "\\": BACKSLASH
+    };
+
+    if (contains(codes, letter)) {
+        return Piece {
+            text: character(codes[letter]),
+            next: at + 2
+        };
+    }
+    if (letter == "x") return read_code(source, at, 2);
+    if (letter == "u") return read_code(source, at, 4);
+    if (letter == "U") return read_code(source, at, 8);
+
+    # A backslash at the end of a line leaves out the line end and the space after it.
+    let mut end = skip_spaces(source, at + 1);
+    if (!several_lines || !at_line_end(source, end)) wrong(source, at, "there is no escape `\\{letter}`");
+    while (is_space(peek(source, end))) end += 1;
+
+    return Piece {
+        text: "",
+        next: end
+    };
+}
+
+function is_space(byte: i32) -> bool {
+    return byte == SPACE || byte == TAB || byte == NEW_LINE || byte == RETURN;
+}
+
+function read_code(source: Source, at: i32, digits: i32) -> Piece {
+    let mut code = 0i64;
+    for (i in range(at + 2, at + 2 + digits)) {
+        let digit = digit_value(peek(source, i));
+        if (digit > 15) wrong(source, at, "expected {digits} hexadecimal digits after the backslash and the letter");
+        code = code * 16 + i64(digit);
+    }
+
+    if (code > 1114111 || (code >= 55296 && code <= 57343)) wrong(source, at, "this isn't the number of a character");
+
+    return Piece {
+        text: character(i32(code)),
+        next: at + 2 + digits
+    };
+}
+
+# The character with this number.
+function character(code: i32) -> string {
+    let mut encoded = [code];
+    if (code >= 65536) {
+        encoded = [240 + code / 262144, 128 + rest(code / 4096, 64), 128 + rest(code / 64, 64), 128 + rest(code, 64)];
+    } else if (code >= 2048) {
+        encoded = [224 + code / 4096, 128 + rest(code / 64, 64), 128 + rest(code, 64)];
+    } else if (code >= 128) {
+        encoded = [192 + code / 64, 128 + rest(code, 64)];
+    }
+
+    return match from_bytes(from_list(encoded)) {
+        Pass(text) => text
+        Fail(error) => ""
+    };
+}
+
+function rest(value: i32, divisor: i32) -> i32 {
+    return value - value / divisor * divisor;
+}
+
+# --- Values ---
+
+# A value as JSON. `depth` says how many lists and tables are around it.
+function read_value(source: Source, at: i32, depth: i32) -> Piece {
+    if (depth > DEEPEST) wrong(source, at, "values can only be nested {DEEPEST} deep");
+
+    let byte = peek(source, at);
+    if (byte == DOUBLE || byte == SINGLE) {
+        let text = read_text(source, at);
+
+        return Piece {
+            text: serialize(text.text),
+            next: text.next
+        };
+    }
+    if (byte == OPEN_LIST) return read_list(source, at, depth);
+    if (byte == OPEN_TABLE) return read_inline_table(source, at, depth);
+
+    return read_word(source, at);
+}
+
+# After spaces, comments and ends of lines, which can all be between the parts of a list.
+function skip_space(source: Source, start: i32) -> i32 {
+    let mut at = skip_spaces(source, start);
+    while (at < len(source.data) && (peek(source, at) == HASH || at_line_end(source, at))) {
+        at = skip_spaces(source, finish_line(source, at));
+    }
+
+    return at;
+}
+
+function read_list(source: Source, start: i32, depth: i32) -> Piece {
+    let mut items: list<string> = [];
+    let mut at = skip_space(source, start + 1);
+
+    while (peek(source, at) != CLOSE_LIST) {
+        if (at >= len(source.data)) wrong(source, start, "this list has no end");
+        let item = read_value(source, at, depth + 1);
+        items = append(items, item.text);
+        at = skip_space(source, item.next);
+        if (peek(source, at) == CLOSE_LIST) stop;
+        if (at >= len(source.data)) wrong(source, start, "this list has no end");
+        if (peek(source, at) != COMMA) wrong(source, at, "expected `,` or `]`, found `{shown(source, at)}`");
+        at = skip_space(source, at + 1);
+    }
+
+    return Piece {
+        text: "[" + join(items, ",") + "]",
+        next: at + 1
+    };
+}
+
+# `{ a = 1, b.c = 2 }`
+function read_inline_table(source: Source, start: i32, depth: i32) -> Piece {
+    let mut tables = new_tables();
+    let mut at = skip_space(source, start + 1);
+
+    while (peek(source, at) != CLOSE_TABLE) {
+        let names = read_names(source, at);
+        let value = read_value(source, after_equals(source, names.next), depth + 1);
+        put(tables, ROOT, names.names, value.text, line_of(source, at));
+        at = skip_space(source, value.next);
+        if (peek(source, at) == CLOSE_TABLE) stop;
+        if (peek(source, at) != COMMA) wrong(source, at, "expected `,` or the closing brace, found `{shown(source, at)}`");
+        at = skip_space(source, at + 1);
+    }
+
+    return Piece {
+        text: table_json(tables, ROOT),
+        next: at + 1
+    };
+}
+
+function after_equals(source: Source, at: i32) -> i32 {
+    if (peek(source, at) != EQUALS) wrong(source, at, "expected `=` after the name, found `{shown(source, at)}`");
+
+    return skip_spaces(source, at + 1);
+}
+
+function is_word_byte(byte: i32) -> bool {
+    return is_name_byte(byte) || byte == DOT || byte == COLON || byte == 43;
+}
+
+# `true`, a number, or a date or time.
+function read_word(source: Source, start: i32) -> Piece {
+    let mut end = start;
+    while (is_word_byte(peek(source, end))) end += 1;
+    if (end == start) wrong(source, start, "expected a value, found `{shown(source, start)}`");
+
+    # A date and a time may have a space between them.
+    let is_date = end - start == 10 && peek(source, start + 4) == DASH;
+    if (is_date && peek(source, end) == SPACE && is_digit(peek(source, end + 1)) && peek(source, end + 3) == COLON) {
+        end += 1;
+        while (is_word_byte(peek(source, end))) end += 1;
+    }
+
+    let word = slice(source.text, start, end);
+    let mut value = word;
+    if (word == "true" || word == "false") {
+        value = word;
+    } else if (peek(source, start + 4) == DASH && end - start >= 10 || peek(source, start + 2) == COLON) {
+        if (!is_moment(word)) wrong(source, start, "`{word}` isn't a date or a time");
+        value = serialize(word);
+    } else {
+        value = number(source, start, word);
+    }
+
+    return Piece {
+        text: value,
+        next: end
+    };
+}
+
+# --- Numbers ---
+
+function digit_value(byte: i32) -> i32 {
+    if (is_digit(byte)) return byte - 48;
+    if (byte >= 97 && byte <= 102) return byte - 87;
+    if (byte >= 65 && byte <= 70) return byte - 55;
+
+    return 99;
+}
+
+# Whether `text` is digits of this base, with single `_` only between them.
+function are_digits(text: string, base: i32) -> bool {
+    let data = bytes(text);
+    let mut after_digit = false;
+    for (i in range(0, len(data))) {
+        if (data[i] == UNDERSCORE) {
+            if (!after_digit) return false;
+            after_digit = false;
+        } else {
+            if (digit_value(data[i]) >= base) return false;
+            after_digit = true;
+        }
+    }
+
+    return after_digit;
+}
+
+# Whether they are digits without a zero in front that isn't needed.
+function are_whole(text: string) -> bool {
+    return are_digits(text, 10) && (len(text) == 1 || !starts_with(text, "0"));
+}
+
+# A number as JSON.
+function number(source: Source, at: i32, word: string) -> string {
+    let signed = starts_with(word, "+") || starts_with(word, "-");
+    let sign = starts_with(word, "-") ? "-" : "";
+    let body = signed ? slice(word, 1, len(word)) : word;
+    if (body == "inf" || body == "nan") wrong(source, at, "`{word}` isn't supported");
+
+    let bases = {
+        "0x": 16,
+        "0o": 8,
+        "0b": 2
+    };
+    let start = slice(body, 0, len(body) < 2 ? len(body) : 2);
+    if (contains(bases, start) && !signed) return in_base(source, at, word, bases[start]);
+
+    let plain = replace(body, "_", "");
+    if (are_whole(body)) {
+        return match parse_i64(sign + plain) {
+            Some(value) => "{value}"
+            None => too_large(source, at, word)
+        };
+    }
+
+    let halves = split(replace(body, "E", "e"), "e");
+    let parts = split(halves[0], ".");
+    let fits = len(halves) <= 2 && len(parts) <= 2 && len(halves) + len(parts) > 2 && are_whole(parts[0]);
+    if (!fits || (len(parts) == 2 && !are_digits(parts[1], 10)) || (len(halves) == 2 && !is_exponent(halves[1]))) {
+        wrong(source, at, "`{word}` isn't a value; a text needs quotes");
+    }
+
+    return sign + plain;
+}
+
+function is_exponent(text: string) -> bool {
+    let signed = starts_with(text, "+") || starts_with(text, "-");
+
+    return are_digits(signed ? slice(text, 1, len(text)) : text, 10);
+}
+
+function too_large(source: Source, at: i32, word: string) -> string {
+    wrong(source, at, "`{word}` is too large");
+
+    return "";
+}
+
+function in_base(source: Source, at: i32, word: string, base: i32) -> string {
+    let digits = slice(word, 2, len(word));
+    if (!are_digits(digits, base)) wrong(source, at, "`{word}` isn't a number");
+
+    let data = bytes(replace(digits, "_", ""));
+    let largest = 9223372036854775807i64;
+    let mut value = 0i64;
+    for (i in range(0, len(data))) {
+        let digit = i64(digit_value(data[i]));
+        if (value > (largest - digit) / i64(base)) return too_large(source, at, word);
+        value = value * i64(base) + digit;
+    }
+
+    return "{value}";
+}
+
+# --- Dates and times ---
+
+# Whether `text` looks like `shape`, where a `0` stands for any digit.
+function has_shape(text: string, shape: string) -> bool {
+    let data = bytes(text);
+    let wanted = bytes(shape);
+    if (len(data) != len(wanted)) return false;
+    for (i in range(0, len(data))) {
+        if (wanted[i] == 48 ? !is_digit(data[i]) : data[i] != wanted[i]) return false;
+    }
+
+    return true;
+}
+
+# Whether the two digits at `at` are a number from `first` to `last`.
+function between(text: string, at: i32, first: i64, last: i64) -> bool {
+    return match parse_i64(slice(text, at, at + 2)) {
+        Some(value) => value >= first && value <= last
+        None => false
+    };
+}
+
+function is_date(text: string) -> bool {
+    return has_shape(text, "0000-00-00") && between(text, 5, 1, 12) && between(text, 8, 1, 31);
+}
+
+# `07:32`, `07:32:00` or `07:32:00.999`
+function is_time(text: string) -> bool {
+    if (has_shape(text, "00:00")) return between(text, 0, 0, 23) && between(text, 3, 0, 59);
+
+    let parts = split(text, ".");
+    if (len(parts) > 2 || (len(parts) == 2 && (!are_digits(parts[1], 10) || contains(parts[1], "_")))) return false;
+
+    return has_shape(parts[0], "00:00:00") && between(text, 0, 0, 23) && between(text, 3, 0, 59) && between(text, 6, 0, 60);
+}
+
+# What comes after a time: `Z` or `+01:00`.
+function is_zone(text: string) -> bool {
+    if (text == "Z" || text == "z") return true;
+    if (!has_shape(text, "+00:00") && !has_shape(text, "-00:00")) return false;
+
+    return between(text, 1, 0, 23) && between(text, 4, 0, 59);
+}
+
+function is_moment(text: string) -> bool {
+    if (len(text) <= 10 || !contains("Tt ", slice(text, 10, 11))) return is_date(text) || is_time(text);
+    if (!is_date(slice(text, 0, 10))) return false;
+
+    let time = slice(text, 11, len(text));
+    for (length in [1, 6]) {
+        let place = len(time) - length;
+        if (place > 0 && is_zone(slice(time, place, len(time)))) return is_time(slice(time, 0, place));
+    }
+
+    return is_time(time);
+}
+
+# --- Documents ---
+
+# The whole document as a JSON object.
+export function document(text: string) -> string {
+    let source = Source {
+        text: text,
+        data: bytes(text)
+    };
+    let mut tables = new_tables();
+    let mut current = ROOT;
+    let mut line = 1;
+    let mut at = 0;
+
+    while (at < len(source.data)) {
+        let start = at;
+        at = skip_spaces(source, at);
+
+        if (peek(source, at) == OPEN_LIST) {
+            let is_list = peek(source, at + 1) == OPEN_LIST;
+            let names = read_names(source, at + (is_list ? 2 : 1));
+            at = names.next;
+            if (peek(source, at) != CLOSE_LIST || (is_list && peek(source, at + 1) != CLOSE_LIST)) {
+                wrong(source, at, "expected the end of the header, found `{shown(source, at)}`");
+            }
+
+            if (is_list) {
+                open_list(tables, names.names, line);
+            } else {
+                open_table(tables, names.names, line);
+            }
+            current = table_at(tables, names.names, line);
+            at += is_list ? 2 : 1;
+        } else if (peek(source, at) != HASH && !at_line_end(source, at)) {
+            let names = read_names(source, at);
+            let value = read_value(source, after_equals(source, names.next), 0);
+            put(tables, current, names.names, value.text, line);
+            at = value.next;
+        }
+
+        at = finish_line(source, at);
+        line += len(split(slice(text, start, at), "\n")) - 1;
+    }
+
+    return table_json(tables, ROOT);
+}

@@ -1,0 +1,152 @@
+grab { join } from "std::text";
+
+# The tables of a document. They are in one list and know each other by their place in it.
+export struct Table {
+    # The names in the order in which they came.
+    names: list<string> = [],
+    # Values, already as JSON.
+    values: map<string, string> = {},
+    tables: map<string, i32> = {},
+    # What `[[name]]` makes: several tables with one name.
+    lists: map<string, list<i32>> = {},
+    # A header `[name]` or a dotted key may make a table only once.
+    has_header: bool = false,
+    is_dotted: bool = false
+}
+
+export const ROOT: i32 = 0;
+
+export function new_tables() -> list<Table> {
+    return [Table {}];
+}
+
+function add_table(mut tables: list<Table>, parent: i32, name: string, table: Table) -> null {
+    tables[parent].names = append(tables[parent].names, name);
+    tables[parent].tables[name] = len(tables);
+    tables = append(tables, table);
+}
+
+# The table that `name` leads to, or the last one of a list.
+function follow(tables: list<Table>, parent: i32, name: string, line: i32) -> i32 {
+    let table = tables[parent];
+    if (contains(table.tables, name)) return table.tables[name];
+    if (contains(table.lists, name)) {
+        let places = table.lists[name];
+
+        return places[len(places) - 1];
+    }
+
+    panic("line {line}: `{name}` is a value already, and not a table");
+}
+
+function is_taken(table: Table, name: string) -> bool {
+    return contains(table.values, name) || contains(table.tables, name) || contains(table.lists, name);
+}
+
+# Makes the tables on the way to the last of `names` that aren't there yet.
+function make_way(mut tables: list<Table>, names: list<string>, line: i32) -> null {
+    let mut place = ROOT;
+    for (i in range(0, len(names) - 1)) {
+        if (!is_taken(tables[place], names[i])) add_table(tables, place, names[i], Table {});
+        place = follow(tables, place, names[i], line);
+    }
+}
+
+# Where the table is that holds the last of `names`.
+function holder(tables: list<Table>, start: i32, names: list<string>, line: i32) -> i32 {
+    let mut place = start;
+    for (i in range(0, len(names) - 1)) place = follow(tables, place, names[i], line);
+
+    return place;
+}
+
+# Where the keys go that come after the header with these names.
+export function table_at(tables: list<Table>, names: list<string>, line: i32) -> i32 {
+    return follow(tables, holder(tables, ROOT, names, line), names[len(names) - 1], line);
+}
+
+# `[a.b]`
+export function open_table(mut tables: list<Table>, names: list<string>, line: i32) -> null {
+    make_way(tables, names, line);
+    let parent = holder(tables, ROOT, names, line);
+    let name = names[len(names) - 1];
+    let shown = join(names, ".");
+
+    if (!is_taken(tables[parent], name)) {
+        add_table(tables, parent, name, Table {
+            has_header: true
+        });
+        return;
+    }
+
+    if (!contains(tables[parent].tables, name)) panic("line {line}: `{shown}` is there already, and not a table");
+
+    let place = tables[parent].tables[name];
+    if (tables[place].has_header || tables[place].is_dotted) panic("line {line}: the table `{shown}` is there already");
+    tables[place].has_header = true;
+}
+
+# `[[a.b]]`
+export function open_list(mut tables: list<Table>, names: list<string>, line: i32) -> null {
+    make_way(tables, names, line);
+    let parent = holder(tables, ROOT, names, line);
+    let name = names[len(names) - 1];
+    let mut places: list<i32> = [];
+
+    if (contains(tables[parent].lists, name)) {
+        places = tables[parent].lists[name];
+    } else {
+        let shown = join(names, ".");
+        if (is_taken(tables[parent], name)) panic("line {line}: `{shown}` is there already, and not a list of tables");
+        tables[parent].names = append(tables[parent].names, name);
+    }
+
+    tables[parent].lists[name] = append(places, len(tables));
+    tables = append(tables, Table {
+        has_header: true
+    });
+}
+
+# `a.b = value` in the table at `start`.
+export function put(mut tables: list<Table>, start: i32, names: list<string>, value: string, line: i32) -> null {
+    let mut place = start;
+    for (i in range(0, len(names) - 1)) {
+        let name = names[i];
+        if (!is_taken(tables[place], name)) {
+            add_table(tables, place, name, Table {
+                is_dotted: true
+            });
+        }
+
+        let next = follow(tables, place, name, line);
+        if (tables[next].has_header) panic("line {line}: `{name}` can't get more keys here, because it has a header of its own");
+        tables[next].is_dotted = true;
+        place = next;
+    }
+
+    let name = names[len(names) - 1];
+    if (is_taken(tables[place], name)) panic("line {line}: `{name}` is there already");
+    tables[place].names = append(tables[place].names, name);
+    tables[place].values[name] = value;
+}
+
+export function table_json(tables: list<Table>, place: i32) -> string {
+    let table = tables[place];
+    let mut parts: list<string> = [];
+
+    for (name in table.names) {
+        let mut value = "";
+        if (contains(table.values, name)) {
+            value = table.values[name];
+        } else if (contains(table.tables, name)) {
+            value = table_json(tables, table.tables[name]);
+        } else {
+            let items = table.lists[name].map(fn(item: i32) -> string => table_json(tables, item));
+            value = "[" + join(items, ",") + "]";
+        }
+
+        parts = append(parts, serialize(name) + ":" + value);
+    }
+
+    return "{{" + join(parts, ",") + "}}";
+}

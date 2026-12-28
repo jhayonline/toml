@@ -1,0 +1,18 @@
+grab { document } from "reader";
+grab { page } from "writer";
+
+# Makes a value from TOML: `let config: Config = read_toml(text);`. Raises an error if the text
+# isn't TOML, which says the line, or if it doesn't fit the type, which says the field.
+export function read_toml<T>(text: string) -> T {
+    return deserialize(document(text));
+}
+
+# Writes a struct or a map as TOML.
+export function write_toml<T>(value: T) -> string {
+    return page(serialize(value));
+}
+
+# TOML as JSON, for tables whose values have different types. Dates and times become texts.
+export function to_json(text: string) -> string {
+    return document(text);
+}
