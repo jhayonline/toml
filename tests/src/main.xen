@@ -1,0 +1,139 @@
+grab { read_toml, write_toml, to_json } from "toml";
+grab { join } from "std::text";
+
+struct Server {
+    host: string,
+    port: i32 = 8080,
+    tags: list<string> = []
+}
+
+struct Config {
+    title: string,
+    debug: bool = false,
+    ratio: float = 1.0,
+    note: Option<string> = None,
+    server: Server,
+    mirrors: list<Server> = [],
+    limits: map<string, i64> = {}
+}
+
+function check(name: string, found: string, expected: string) -> null {
+    if (found != expected) panic("{name}\n  found:    {found}\n  expected: {expected}");
+}
+
+function gives(toml: string, json: string) -> null {
+    check(toml, to_json(toml), json);
+}
+
+function fails(toml: string, message: string) -> null {
+    let mut found = "no error";
+    try {
+        found = to_json(toml);
+    } catch (error) {
+        found = error.message;
+    }
+    check(toml, found, message);
+}
+
+function values() -> null {
+    gives("", "{{}}");
+    gives("# nothing\n\n  # more", "{{}}");
+    gives("a = 1\nb = -2 # two\r\nc = +3\nd = 1_000", "{{\"a\":1,\"b\":-2,\"c\":3,\"d\":1000}}");
+    gives("a = 0xDEAD_beef\nb = 0o755\nc = 0b1101\nd = 0", "{{\"a\":3735928559,\"b\":493,\"c\":13,\"d\":0}}");
+    gives("a = 9223372036854775807\nb = -9223372036854775808", "{{\"a\":9223372036854775807,\"b\":-9223372036854775808}}");
+    gives("a = 0x7fffffffffffffff", "{{\"a\":9223372036854775807}}");
+    gives("a = 3.14\nb = -0.01\nc = 5e+22\nd = 6.626E-34\ne = 1_0.2_5\nf = 1e06", "{{\"a\":3.14,\"b\":-0.01,\"c\":5e+22,\"d\":6.626E-34,\"e\":10.25,\"f\":1e06}}");
+    gives("a = true\nb = false", "{{\"a\":true,\"b\":false}}");
+    gives("a = 1979-05-27T07:32:00Z\nb = 1979-05-27 00:32:00.5-07:00\nc = 1979-05-27\nd = 07:32:00", "{{\"a\":\"1979-05-27T07:32:00Z\",\"b\":\"1979-05-27 00:32:00.5-07:00\",\"c\":\"1979-05-27\",\"d\":\"07:32:00\"}}");
+    gives("a = [1, 2,]\nb = [\n  [1], # one\n\n  [\"x\", 'y'],\n]\nc = []", "{{\"a\":[1,2],\"b\":[[1],[\"x\",\"y\"]],\"c\":[]}}");
+    gives("a = {{ # one\n  x = 1,\n\n  y = 07:32,\n}}", "{{\"a\":{{\"x\":1,\"y\":\"07:32\"}}}}");
+    gives("a = {{ x = 1, y.z = \"2\" }}\nb = {{}}", "{{\"a\":{{\"x\":1,\"y\":{{\"z\":\"2\"}}}},\"b\":{{}}}}");
+}
+
+function texts() -> null {
+    gives("a = \"tab\\t quote\\\" slash\\\\ \\u00e9 \\U0001F600\"", "{{\"a\":" + serialize("tab\t quote\" slash\\ é 😀") + "}}");
+    gives("a = 'C:\\new'", "{{\"a\":\"C:\\\\new\"}}");
+    gives("a = \"\"\"\none\ntwo \"quoted\"\"\"\"", "{{\"a\":\"one\\ntwo \\\"quoted\\\"\"}}");
+    gives("a = \"\"\"one \\\n\n    two\"\"\"", "{{\"a\":\"one two\"}}");
+    gives("a = '''\nraw \\n\n'''", "{{\"a\":\"raw \\\\n\\n\"}}");
+    gives("a = \"\"\nb = ''\nc = \"\"\"\"\"\"", "{{\"a\":\"\",\"b\":\"\",\"c\":\"\"}}");
+    gives("a = \"# not a comment\" # a comment", "{{\"a\":\"# not a comment\"}}");
+}
+
+function tables() -> null {
+    gives("[a]\nx = 1\n[a.b]\ny = 2\n[c]", "{{\"a\":{{\"x\":1,\"b\":{{\"y\":2}}}},\"c\":{{}}}}");
+    gives("[a.b.c]\nx = 1\n[a]\ny = 2", "{{\"a\":{{\"b\":{{\"c\":{{\"x\":1}}}},\"y\":2}}}}");
+    gives("a.b.c = 1\na.b.d = 2\n\"x y\".'z' = 3", "{{\"a\":{{\"b\":{{\"c\":1,\"d\":2}}}},\"x y\":{{\"z\":3}}}}");
+    gives("[[a]]\nx = 1\n[a.b]\ny = 2\n[[a]]\nx = 3\n[[a.c]]\n[[a.c]]\nz = 4", "{{\"a\":[{{\"x\":1,\"b\":{{\"y\":2}}}},{{\"x\":3,\"c\":[{{}},{{\"z\":4}}]}}]}}");
+    gives("[ a . \"b.c\" ]\n1234 = 1", "{{\"a\":{{\"b.c\":{{\"1234\":1}}}}}}");
+    gives("[fruit]\napple.color = 1\n[fruit.apple.taste]\nsweet = true", "{{\"fruit\":{{\"apple\":{{\"color\":1,\"taste\":{{\"sweet\":true}}}}}}}}");
+}
+
+function mistakes() -> null {
+    fails("a = 1\na = 2", "line 2: `a` is there already");
+    fails("[a]\n[b]\n[a]", "line 3: the table `a` is there already");
+    fails("a = 1\n[a]", "line 2: `a` is there already, and not a table");
+    fails("a = 1\n[a.b]", "line 2: `a` is a value already, and not a table");
+    fails("a = [1]\n[[a]]", "line 2: `a` is there already, and not a list of tables");
+    fails("a = {{ x = 1 }}\n[a.b]", "line 2: `a` is a value already, and not a table");
+    fails("[a.b]\nx = 1\n[a]\nb.y = 2", "line 4: `b` can't get more keys here, because it has a header of its own");
+    fails("a = hello", "line 1: `hello` isn't a value; a text needs quotes");
+    fails("a = 012", "line 1: `012` isn't a value; a text needs quotes");
+    fails("a = 1__0", "line 1: `1__0` isn't a value; a text needs quotes");
+    fails("a = 1.", "line 1: `1.` isn't a value; a text needs quotes");
+    fails("a = 9223372036854775808", "line 1: `9223372036854775808` is too large");
+    fails("a = 0xffffffffffffffff", "line 1: `0xffffffffffffffff` is too large");
+    fails("a = inf", "line 1: `inf` isn't supported");
+    fails("a = 1979-13-27", "line 1: `1979-13-27` isn't a date or a time");
+    fails("a =", "line 1: expected a value, found `the end of the line`");
+    fails("a", "line 1: expected `=` after the name, found `the end of the line`");
+    fails("a = 1 b = 2", "line 1: expected the end of the line, found `b`");
+    fails("\n\na = \"open", "line 3: this text has no end");
+    fails("a = \"open\nb = 2", "line 1: this text doesn't end on its line");
+    fails("a = \"\\q\"", "line 1: there is no escape `\\q`");
+    fails("a = \"\\ud800\"", "line 1: this isn't the number of a character");
+    fails("a = [1, 2", "line 1: this list has no end");
+    fails("a = [1 2]", "line 1: expected `,` or `]`, found `2`");
+    fails("a = {{ x = 1,\n y = 2", "line 2: expected `,` or the closing brace, found `the end of the line`");
+    fails("a = {{ x = 1,\n x = 2 }}", "line 2: `x` is there already");
+    fails("a = {{", "line 1: expected a name, found `the end of the line`");
+    fails("[a", "line 1: expected the end of the header, found `the end of the line`");
+    fails("é = 1", "line 1: expected a name, found `é`");
+
+    let deep = join(range(0, 5000).map(fn(i: i32) -> string => "["), "");
+    fails("a = " + deep, "line 1: values can only be nested 100 deep");
+}
+
+function structs() -> null {
+    let text = "title = \"Shop\"\nratio = 0.5\n\n[server]\nhost = \"127.0.0.1\"\ntags = [\"a\", \"b\"]\n\n[[mirrors]]\nhost = \"one\"\nport = 1\n\n[[mirrors]]\nhost = \"two\"\n\n[limits]\n\"a day\" = 5";
+    let config: Config = read_toml(text);
+    check("a field", config.server.host, "127.0.0.1");
+    check("a default", "{config.server.port} {config.debug}", "8080 false");
+    check("a list of structs", "{len(config.mirrors)} {config.mirrors[1].host}", "2 two");
+    check("a map", serialize(config.limits), "{{\"a day\":5}}");
+
+    let written = write_toml(config);
+    check("written", written, "title = \"Shop\"\ndebug = false\nratio = 0.5\n\n[server]\nhost = \"127.0.0.1\"\nport = 8080\ntags = [\"a\", \"b\"]\n\n[[mirrors]]\nhost = \"one\"\nport = 1\ntags = []\n\n[[mirrors]]\nhost = \"two\"\nport = 8080\ntags = []\n\n[limits]\n\"a day\" = 5\n");
+    let again: Config = read_toml(written);
+    check("there and back", serialize(again), serialize(config));
+
+    let mut message = "";
+    try {
+        let broken: Config = read_toml("title = 1");
+        message = broken.title;
+    } catch (error) {
+        message = error.message;
+    }
+    check("a wrong type", message, "title: expected a string, found a number");
+}
+
+function main() -> i32 {
+    values();
+    texts();
+    tables();
+    mistakes();
+    structs();
+
+    echo("all tests passed");
+    return 0;
+}
