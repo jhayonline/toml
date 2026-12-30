@@ -1,33 +1,38 @@
-grab { join } from "std::text";
-grab { object_or_panic, parse_or_panic, kind_or_panic, length_or_panic, at_or_panic, Value } from "std::json";
+grab { join, starts_with } from "std::text";
+grab { members, items } from "std::json";
 
 # Writes a JSON object as TOML: first its values, then its tables.
 export function page(json: string) -> string {
-    let value = parse_or_panic(json);
-    if (value.kind_or_panic() != "object") panic("only a struct or a map can be written as TOML");
+    if (!is_object(json)) panic("only a struct or a map can be written as TOML");
 
     let path: list<string> = [];
 
     return join(table_lines(json, path), "\n") + "\n";
 }
 
+function is_object(json: string) -> bool {
+    return starts_with(json, "{{");
+}
+
+function is_array(json: string) -> bool {
+    return starts_with(json, "[");
+}
+
 function table_lines(json: string, path: list<string>) -> list<string> {
     let mut values: list<string> = [];
     let mut tables: list<string> = [];
 
-    for (name, part in object_or_panic(json)) {
-        let value = parse_or_panic(part);
-        let kind = value.kind_or_panic();
+    for (name, part in members(json)) {
         let inside = append(path, name_text(name));
         let header = join(inside, ".");
 
-        if (kind == "null") skip;
-        if (kind == "object") {
+        if (part == "null") skip;
+        if (is_object(part)) {
             tables = tables + ["", "[{header}]"] + table_lines(part, inside);
-        } else if (are_tables(value)) {
-            for (item in items_of(value)) tables = tables + ["", "[[{header}]]"] + table_lines(item, inside);
+        } else if (are_tables(part)) {
+            for (item in items(part)) tables = tables + ["", "[[{header}]]"] + table_lines(item, inside);
         } else {
-            values = append(values, name_text(name) + " = " + inline(value));
+            values = append(values, name_text(name) + " = " + inline(part));
         }
     }
 
@@ -41,40 +46,27 @@ function drop_first(lines: list<string>) -> list<string> {
     return range(1, len(lines)).map(fn(i: i32) -> string => lines[i]);
 }
 
-function items_of(value: Value) -> list<string> {
-    let mut items: list<string> = [];
-    for (i in range(0i64, value.length_or_panic())) items = append(items, value.at_or_panic(i).raw);
+function are_tables(json: string) -> bool {
+    if (!is_array(json)) return false;
 
-    return items;
-}
+    let parts = items(json);
+    for (part in parts) if (!is_object(part)) return false;
 
-function are_tables(value: Value) -> bool {
-    if (value.kind_or_panic() != "array") return false;
-
-    let items = items_of(value);
-    for (item in items) if (parse_or_panic(item).kind_or_panic() != "object") return false;
-
-    return len(items) > 0;
+    return len(parts) > 0;
 }
 
 # A value on one line. JSON writes texts, numbers and bools as TOML does.
-function inline(value: Value) -> string {
-    let kind = value.kind_or_panic();
-    if (kind == "null") panic("TOML has no way to write a `None` in a list");
-    if (kind == "array") return "[" + join(items_of(value).map(inline_text), ", ") + "]";
-    if (kind != "object") return value.raw;
+function inline(json: string) -> string {
+    if (json == "null") panic("TOML has no way to write a `None` in a list");
+    if (is_array(json)) return "[" + join(items(json).map(inline), ", ") + "]";
+    if (!is_object(json)) return json;
 
     let mut parts: list<string> = [];
-    for (name, part in object_or_panic(value.raw)) {
-        let inside = parse_or_panic(part);
-        if (inside.kind_or_panic() != "null") parts = append(parts, name_text(name) + " = " + inline(inside));
+    for (name, part in members(json)) {
+        if (part != "null") parts = append(parts, name_text(name) + " = " + inline(part));
     }
 
     return len(parts) == 0 ? "{{}}" : "{{ " + join(parts, ", ") + " }}";
-}
-
-function inline_text(json: string) -> string {
-    return inline(parse_or_panic(json));
 }
 
 # A name as it is, or in quotes if it needs them.

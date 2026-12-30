@@ -10,7 +10,7 @@ struct Server {
 struct Config {
     title: string,
     debug: bool = false,
-    ratio: float = 1.0,
+    ratio: f64 = 1.0,
     note: Option<string> = None,
     server: Server,
     mirrors: list<Server> = [],
